@@ -31,7 +31,7 @@ locals {
   # data disk. GCE disks cannot shrink, so changing this recreates the VM (see
   # terraform_data.inventree_boot_disk). That is safe: the data disk and the
   # static IP are separate resources.
-  inventree_boot_disk_size = 10
+  inventree_boot_disk_size = 30
 
   # .env consumed by docker-compose inside the container (mounted at /app/.env)
   inventree_env = <<-EOT
@@ -102,18 +102,25 @@ locals {
 
     # --restart=on-failure (not always): on reboot Docker must NOT start the
     # container before this script has mounted the data disk.
-    docker run \
-      --name=inventree \
-      --detach \
-      --privileged \
-      --restart=on-failure \
-      --log-driver=gcplogs \
-      --publish 80:80 \
-      --publish 443:443 \
-      --volume $CONF/.env:/app/.env:ro \
-      --volume $MNT/data:/app/inventree-data \
-      --volume inventree-docker:/var/lib/docker \
-      ${var.inventree_image}
+    # Retry: on a fresh VM the SA's logging.logWriter role may not have
+    # propagated yet, and the gcplogs driver then refuses to start the container.
+    for attempt in $(seq 1 30); do
+      docker rm -f inventree 2>/dev/null || true
+      docker run \
+        --name=inventree \
+        --detach \
+        --privileged \
+        --restart=on-failure \
+        --log-driver=gcplogs \
+        --publish 80:80 \
+        --publish 443:443 \
+        --volume $CONF/.env:/app/.env:ro \
+        --volume $MNT/data:/app/inventree-data \
+        --volume inventree-docker:/var/lib/docker \
+        ${var.inventree_image} && break
+      echo "docker run failed (attempt $attempt), retrying in 20s"
+      sleep 20
+    done
 
     # Remove old outer images (the running one is in use and is kept)
     docker image prune -af || true
