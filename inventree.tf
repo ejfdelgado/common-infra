@@ -189,7 +189,7 @@ resource "google_compute_instance" "inventree" {
       image = "cos-cloud/cos-stable"
       # 10 GB is the COS minimum. It only holds the OS and Docker images
       # (~0.5 GB outer image + ~3 GB inner images); data lives on the data disk.
-      size = 10
+      size = 30
       type  = "pd-balanced"
     }
 
