@@ -26,6 +26,13 @@ locals {
   # Device name of the data disk -> /dev/disk/by-id/google-<name> inside the VM
   inventree_data_device = "inventree-data"
 
+  # Boot disk size in GB. 10 GB is the COS minimum. It only holds the OS and
+  # Docker images (~0.5 GB outer image + ~3 GB inner images); data lives on the
+  # data disk. GCE disks cannot shrink, so changing this recreates the VM (see
+  # terraform_data.inventree_boot_disk). That is safe: the data disk and the
+  # static IP are separate resources.
+  inventree_boot_disk_size = 10
+
   # .env consumed by docker-compose inside the container (mounted at /app/.env)
   inventree_env = <<-EOT
     COMPOSE_PROJECT_NAME=inventree
@@ -175,6 +182,13 @@ resource "google_compute_firewall" "inventree_web" {
   target_tags   = ["inventree-server"]
 }
 
+# Changing the boot disk size changes this resource, which replaces the VM
+# (via replace_triggered_by) instead of trying an in-place resize, which GCE
+# rejects when the new size is smaller.
+resource "terraform_data" "inventree_boot_disk" {
+  input = local.inventree_boot_disk_size
+}
+
 resource "google_compute_instance" "inventree" {
   name                      = "${var.environment}-inventree"
   machine_type              = var.inventree_machine_type
@@ -187,9 +201,7 @@ resource "google_compute_instance" "inventree" {
 
     initialize_params {
       image = "cos-cloud/cos-stable"
-      # 10 GB is the COS minimum. It only holds the OS and Docker images
-      # (~0.5 GB outer image + ~3 GB inner images); data lives on the data disk.
-      size = 30
+      size  = local.inventree_boot_disk_size
       type  = "pd-balanced"
     }
 
@@ -251,6 +263,10 @@ resource "google_compute_instance" "inventree" {
   ]
 
   depends_on = [google_project_iam_member.inventree_sa_roles]
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.inventree_boot_disk]
+  }
 }
 
 # Configure at:
