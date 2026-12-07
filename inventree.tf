@@ -1,15 +1,17 @@
 # InvenTree on a single Compute Engine VM (Container-Optimized OS) running the
 # Docker-in-Docker image built from ../inventree/compose (see publish.sh there).
 #
-# Traffic: HTTPS LB (managed cert) -> instance group -> VM:80 -> container:80 (Caddy)
+# Traffic: Internet -> VM static IP :80/:443 -> container -> Caddy (Let's Encrypt cert)
+# No load balancer: Caddy obtains and renews the certificate itself and stores it
+# on the data disk (inventree-data/caddy), so it survives VM recreation.
 #
 # Remember:
-# Get the Load Balancer frontend IP from the "inventree_lb_ip" output:
-#   terraform output inventree_lb_ip
-# Add an A record on the DNS:  gsb (pro) / gsb-stg (stg)  ->  <frontend_ip>
+# Get the VM static IP from the "inventree_ip" output:
+#   terraform output inventree_ip
+# Add an A record on the DNS:  gsb (pro) / gsb-stg (stg)  ->  <vm_ip>
 # The check:
 #   dig gsb.pais.tv +short
-# The managed certificate stays PROVISIONING until the DNS points to the LB.
+# Caddy keeps retrying the certificate until the DNS points to the VM.
 #
 # Required secrets in ../common-secrets/pro.json:
 #   "inventree": {
@@ -29,7 +31,7 @@ locals {
     COMPOSE_PROJECT_NAME=inventree
     INVENTREE_TAG=stable
     INVENTREE_SITE_URL="https://${local.inventree_domain}"
-    INVENTREE_PROXY_ADDRESS=":80"
+    INVENTREE_PROXY_ADDRESS="${local.inventree_domain}"
     INVENTREE_WEB_PORT=8000
     INVENTREE_USE_X_FORWARDED_HOST=True
     INVENTREE_USE_X_FORWARDED_PORT=True
@@ -57,8 +59,8 @@ locals {
   inventree_startup_script = <<-EOT
     #!/bin/bash
 
-    # COS guest firewall drops everything except 22 by default: open port 80
-    for port in 22 80; do
+    # COS guest firewall drops everything except 22 by default: open 80 and 443
+    for port in 22 80 443; do
       iptables -C INPUT -p tcp --dport $port -j ACCEPT 2>/dev/null || \
         iptables -A INPUT -p tcp --dport $port -j ACCEPT
     done
@@ -100,6 +102,7 @@ locals {
       --restart=on-failure \
       --log-driver=gcplogs \
       --publish 80:80 \
+      --publish 443:443 \
       --volume $CONF/.env:/app/.env:ro \
       --volume $MNT/data:/app/inventree-data \
       --volume inventree-docker:/var/lib/docker \
@@ -152,17 +155,23 @@ resource "google_compute_disk" "inventree_data" {
 # VM
 # ---------------------------------------------------------------------------
 
-resource "google_compute_firewall" "inventree_lb" {
-  name    = "${var.environment}-inventree-lb"
+# Static IP so the DNS A record never changes
+resource "google_compute_address" "inventree" {
+  name   = "${var.environment}-inventree-vm-ip"
+  region = var.region
+}
+
+resource "google_compute_firewall" "inventree_web" {
+  name    = "${var.environment}-inventree-web"
   network = "default"
 
   allow {
     protocol = "tcp"
-    ports    = ["80"]
+    # 80 is needed by Let's Encrypt (HTTP-01 challenge) and redirects to 443
+    ports = ["80", "443"]
   }
 
-  # Google Cloud Load Balancer + health check ranges only
-  source_ranges = ["130.211.0.0/22", "35.191.0.0/16"]
+  source_ranges = ["0.0.0.0/0"]
   target_tags   = ["inventree-server"]
 }
 
@@ -178,7 +187,9 @@ resource "google_compute_instance" "inventree" {
 
     initialize_params {
       image = "cos-cloud/cos-stable"
-      size  = 30
+      # 10 GB is the COS minimum. It only holds the OS and Docker images
+      # (~0.5 GB outer image + ~3 GB inner images); data lives on the data disk.
+      size = 10
       type  = "pd-balanced"
     }
 
@@ -210,8 +221,8 @@ resource "google_compute_instance" "inventree" {
 
   network_interface {
     network = "default"
-    # Ephemeral public IP: needed to pull images (no Cloud NAT) and for SSH
     access_config {
+      nat_ip       = google_compute_address.inventree.address
       network_tier = "PREMIUM"
     }
     stack_type = "IPV4_ONLY"
@@ -242,109 +253,10 @@ resource "google_compute_instance" "inventree" {
   depends_on = [google_project_iam_member.inventree_sa_roles]
 }
 
-# ---------------------------------------------------------------------------
-# HTTPS Load Balancer
-# ---------------------------------------------------------------------------
-
-resource "google_compute_instance_group" "inventree" {
-  name      = "${var.environment}-inventree-group"
-  zone      = var.zone
-  instances = [google_compute_instance.inventree.self_link]
-
-  named_port {
-    name = "http"
-    port = "80"
-  }
-}
-
-resource "google_compute_health_check" "inventree" {
-  name               = "${var.environment}-inventree-health-check"
-  timeout_sec        = 10
-  check_interval_sec = 20
-
-  http_health_check {
-    # Host must be in Django's ALLOWED_HOSTS (derived from INVENTREE_SITE_URL)
-    port         = 80
-    host         = local.inventree_domain
-    request_path = "/api/system/health/"
-  }
-
-  log_config {
-    enable = false
-  }
-}
-
-resource "google_compute_backend_service" "inventree" {
-  name        = "${var.environment}-inventree-bksrv"
-  protocol    = "HTTP"
-  port_name   = "http"
-  timeout_sec = 300
-  enable_cdn  = false
-
-  backend {
-    group = google_compute_instance_group.inventree.self_link
-  }
-
-  health_checks = [google_compute_health_check.inventree.self_link]
-}
-
-resource "google_compute_url_map" "inventree" {
-  name            = "${var.environment}-inventree-map"
-  default_service = google_compute_backend_service.inventree.id
-}
-
-resource "google_compute_managed_ssl_certificate" "inventree" {
-  name = "${var.environment}-inventree-cert"
-  managed {
-    domains = ["${local.inventree_domain}."]
-  }
-}
-
-resource "google_compute_target_https_proxy" "inventree" {
-  name             = "${var.environment}-inventree-proxy"
-  url_map          = google_compute_url_map.inventree.id
-  ssl_certificates = [google_compute_managed_ssl_certificate.inventree.id]
-}
-
-# Static frontend IP, so the DNS A record never changes
-resource "google_compute_global_address" "inventree" {
-  name = "${var.environment}-inventree-ip"
-}
-
-resource "google_compute_global_forwarding_rule" "inventree_https" {
-  name       = "${var.environment}-inventree-https"
-  target     = google_compute_target_https_proxy.inventree.id
-  ip_address = google_compute_global_address.inventree.id
-  port_range = "443"
-}
-
-# Port 80: redirect everything to HTTPS
-resource "google_compute_url_map" "inventree_http_redirect" {
-  name = "${var.environment}-inventree-http-redirect"
-
-  default_url_redirect {
-    https_redirect         = true
-    redirect_response_code = "MOVED_PERMANENTLY_DEFAULT"
-    strip_query            = false
-  }
-}
-
-resource "google_compute_target_http_proxy" "inventree_http" {
-  name    = "${var.environment}-inventree-http"
-  url_map = google_compute_url_map.inventree_http_redirect.id
-}
-
-resource "google_compute_global_forwarding_rule" "inventree_http" {
-  name       = "${var.environment}-inventree-http"
-  target     = google_compute_target_http_proxy.inventree_http.id
-  ip_address = google_compute_global_address.inventree.id
-  port_range = "80"
-}
-
 # Configure at:
 # https://admin.google.com/ac/domains/manage
 # Seleccionar "Ver detalles" y Iniciar sesión en la consola de DNS
-output "inventree_lb_ip" {
+output "inventree_ip" {
   description = "Create the DNS A record gsb / gsb-stg pointing to this IP"
-  value       = google_compute_global_address.inventree.address
+  value       = google_compute_address.inventree.address
 }
