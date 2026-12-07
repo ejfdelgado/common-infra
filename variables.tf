@@ -85,3 +85,15 @@ variable "cors_allowed" {
     "http://localhost:4200"
   ]
 }
+
+variable "inventree_image" {
+  description = "InvenTree Docker-in-Docker image (built with inventree/compose/publish.sh)"
+  type        = string
+  default     = "us-central1-docker.pkg.dev/ejfexperiments/ejfexperiments/inventree:1.0.0"
+}
+
+variable "inventree_machine_type" {
+  description = "InvenTree VM machine type"
+  type        = string
+  default     = "e2-medium"
+}
